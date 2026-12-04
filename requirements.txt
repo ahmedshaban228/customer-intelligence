@@ -1,0 +1,5 @@
+-r artifacts/pinned_requirements.txt
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.6
+streamlit>=1.33
