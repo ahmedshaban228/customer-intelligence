@@ -1,0 +1,52 @@
+{
+  "numerical_features": [
+    "age",
+    "transaction_rows_365d",
+    "purchase_days_365d",
+    "total_spend_365d",
+    "avg_row_price_365d",
+    "unique_articles_365d",
+    "recency_days",
+    "channel_1_rows_365d",
+    "channel_2_rows_365d",
+    "channel_1_ratio_365d"
+  ],
+  "categorical_features": [
+    "club_member_status",
+    "fashion_news_frequency"
+  ],
+  "thresholds": {
+    "model1": 0.5,
+    "model3": 0.4313131313131313
+  },
+  "categories": {
+    "club_member_status": [
+      "ACTIVE",
+      "PRE-CREATE"
+    ],
+    "fashion_news_frequency": [
+      "NONE",
+      "Regularly"
+    ]
+  },
+  "numeric_defaults": {
+    "age": 31.0,
+    "transaction_rows_365d": 8.0,
+    "purchase_days_365d": 2.0,
+    "total_spend_365d": 0.20330508,
+    "avg_row_price_365d": 0.0264096,
+    "unique_articles_365d": 7.0,
+    "recency_days": 90.0,
+    "channel_1_rows_365d": 1.0,
+    "channel_2_rows_365d": 4.0,
+    "channel_1_ratio_365d": 0.071429
+  },
+  "versions": {
+    "python": "3.13.18",
+    "scikit-learn": "1.6.1",
+    "xgboost": "3.4.1",
+    "numpy": "2.4.6",
+    "pandas": "2.2.3",
+    "joblib": "1.6.0"
+  }
+}
