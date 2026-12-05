@@ -1,5 +1,10 @@
-"""Shared inference logic — used by both the FastAPI service and the Streamlit app."""
+"""Shared inference logic — used by both the FastAPI service and the Streamlit app.
+
+Models 1 & 3 use the customer's LATEST monthly snapshot.
+Model 2 (customer value) needs 3 CONSECUTIVE monthly snapshots ending at the latest one.
+"""
 import json
+import math
 from pathlib import Path
 
 import joblib
@@ -9,92 +14,190 @@ import pandas as pd
 ART_DIR = Path(__file__).parent / "artifacts"
 
 
+def _unpack(spec, art_dir: Path):
+    if spec is None:
+        return None
+    if "obj" in spec:
+        return spec["obj"]
+    from xgboost import XGBClassifier, XGBRegressor
+
+    est = XGBClassifier() if spec["xgb"] == "classifier" else XGBRegressor()
+    est.load_model(str(art_dir / spec["file"]))
+    return est
+
+
+def _prob1(model, Xp):
+    classes = list(getattr(model, "classes_", [0, 1]))
+    return model.predict_proba(Xp)[:, classes.index(1)]
+
+
+def build_sequence_row(window: pd.DataFrame, num, cat, trend) -> dict:
+    """window = 3 consecutive monthly snapshots (oldest -> latest). Same logic as the notebook."""
+    cur_date = window.iloc[-1]["snapshot_date"]
+    row = {
+        "snapshot_month_num": int(cur_date.year * 12 + cur_date.month),
+        "snapshot_month_sin": float(np.sin(2 * np.pi * cur_date.month / 12)),
+        "snapshot_month_cos": float(np.cos(2 * np.pi * cur_date.month / 12)),
+    }
+    for lag, (_, r) in zip((2, 1, 0), window.iterrows()):
+        for f in num + cat:
+            row[f"{f}_t_minus_{lag}"] = r[f]
+    for f in trend:
+        oldest = pd.to_numeric(window.iloc[0][f], errors="coerce")
+        prev = pd.to_numeric(window.iloc[1][f], errors="coerce")
+        cur = pd.to_numeric(window.iloc[2][f], errors="coerce")
+        row[f"{f}_change_last_month"] = cur - prev
+        row[f"{f}_change_3_months"] = cur - oldest
+    return row
+
+
 class Predictor:
     def __init__(self, art_dir: Path = ART_DIR):
         self.meta = json.loads((art_dir / "metadata.json").read_text())
         self.num = self.meta["numerical_features"]
         self.cat = self.meta["categorical_features"]
         self.features = self.num + self.cat
+        self.trend = self.meta["trend_features"]
+        self.temporal = self.meta["temporal_features"]
         self.t1 = self.meta["thresholds"]["model1"]
         self.t3 = self.meta["thresholds"]["model3"]
 
-        self.m1 = joblib.load(art_dir / "model1_purchase.joblib")
-        self.m2 = joblib.load(art_dir / "model2_value.joblib")
-        if self.m2.get("stage1_model") is None:
-            from xgboost import XGBClassifier
+        m1 = joblib.load(art_dir / "model1_purchase.joblib")
+        self.m1_pre, self.m1 = m1["preprocessor"], _unpack(m1["model"], art_dir)
 
-            xgb = XGBClassifier()
-            xgb.load_model(str(art_dir / "model2_xgb.json"))
-            self.m2["stage1_model"] = xgb
-        self.m3 = joblib.load(art_dir / "model3_repeat.joblib")
+        m3 = joblib.load(art_dir / "model3_repeat.joblib")
+        self.m3_pre, self.m3 = m3["preprocessor"], _unpack(m3["model"], art_dir)
 
-    # ---------- feature preparation ----------
-    def _prepare(self, records: list[dict]) -> pd.DataFrame:
-        df = pd.DataFrame(records)
+        m2 = joblib.load(art_dir / "model2_value.joblib")
+        self.m2_mode = m2["mode"]
+        self.m2_pre = m2["preprocessor"]
+        self.m2_log1p = m2.get("log1p", False)
+        self.m2_reg = _unpack(m2.get("regressor"), art_dir)
+        self.m2_clf = _unpack(m2.get("classifier"), art_dir)
+        self.m2_const = m2.get("constant_prob")
+        self.m2_cond = _unpack(m2.get("conditional"), art_dir)
 
+    # ---------- preparation ----------
+    def _derive(self, df: pd.DataFrame) -> pd.DataFrame:
         for c in self.features:
             if c not in df.columns:
                 df[c] = np.nan
-
         for c in self.num:
             df[c] = pd.to_numeric(df[c], errors="coerce")
 
-        # derived features (لو المستخدم ما بعتهمش)
         rows = df["transaction_rows_365d"]
-        mask = df["avg_row_price_365d"].isna() & (rows > 0)
-        df.loc[mask, "avg_row_price_365d"] = (
-            df.loc[mask, "total_spend_365d"] / rows[mask]
-        )
+        m = df["avg_row_price_365d"].isna() & (rows > 0)
+        df.loc[m, "avg_row_price_365d"] = df.loc[m, "total_spend_365d"] / rows[m]
 
         ch_total = df["channel_1_rows_365d"] + df["channel_2_rows_365d"]
-        mask = df["channel_1_ratio_365d"].isna() & (ch_total > 0)
-        df.loc[mask, "channel_1_ratio_365d"] = (
-            df.loc[mask, "channel_1_rows_365d"] / ch_total[mask]
-        )
+        m = df["channel_1_ratio_365d"].isna() & (ch_total > 0)
+        df.loc[m, "channel_1_ratio_365d"] = df.loc[m, "channel_1_rows_365d"] / ch_total[m]
 
         for c in self.cat:
             s = df[c].astype(object)
             df[c] = s.where(s.notna(), np.nan)
+        return df
 
-        return df[self.features]
+    # ---------- Model 2 ----------
+    def _predict_m2(self, seq_df: pd.DataFrame):
+        Xp = self.m2_pre.transform(seq_df[self.temporal])
+        n = len(seq_df)
+        p_stage = np.full(n, np.nan)
+        cond = np.full(n, np.nan)
+        if self.m2_mode == "single":
+            pred = self.m2_reg.predict(Xp)
+            if self.m2_log1p:
+                pred = np.expm1(pred)
+            expected = np.maximum(pred, 0)
+        else:
+            p_stage = (
+                _prob1(self.m2_clf, Xp) if self.m2_clf is not None
+                else np.full(n, float(self.m2_const))
+            )
+            cond = np.maximum(np.expm1(self.m2_cond.predict(Xp)), 0)
+            expected = p_stage * cond
+        return expected, p_stage, cond
 
-    # ---------- inference ----------
-    def predict(self, records: list[dict]) -> list[dict]:
-        X = self._prepare(records)
+    # ---------- main entry ----------
+    def predict_snapshots(self, snapshots: pd.DataFrame) -> pd.DataFrame:
+        """snapshots: one row per customer-month (customer_id, snapshot_date + features).
+        Returns one row per customer (based on the latest snapshot)."""
+        df = snapshots.copy()
+        if "customer_id" not in df.columns:
+            df["customer_id"] = np.arange(len(df))
+        if "snapshot_date" not in df.columns:
+            df["snapshot_date"] = pd.NaT
+        df["snapshot_date"] = pd.to_datetime(df["snapshot_date"], errors="coerce")
+        df = self._derive(df)
+        df = df.sort_values(["customer_id", "snapshot_date"], kind="stable")
 
-        # Model 1 — purchase in next 30d
-        p1 = self.m1["model"].predict_proba(
-            self.m1["preprocessor"].transform(X)
-        )[:, 1]
+        latest = df.groupby("customer_id", sort=False).tail(1).reset_index(drop=True)
+        X = latest[self.features]
 
-        # Model 2 — two-stage expected value
-        p_buy = self.m2["stage1_model"].predict_proba(
-            self.m2["stage1_preprocessor"].transform(X)
-        )[:, 1]
-        cond = np.maximum(
-            self.m2["stage2_model"].predict(
-                self.m2["stage2_preprocessor"].transform(X)
-            ),
-            0,
+        p1 = _prob1(self.m1, self.m1_pre.transform(X))
+        p3 = _prob1(self.m3, self.m3_pre.transform(X))
+
+        # --- Model 2: needs 3 consecutive months ending at the latest snapshot ---
+        pos = {cid: i for i, cid in enumerate(latest["customer_id"])}
+        seq_rows, seq_pos = [], []
+        for cid, g in df.groupby("customer_id", sort=False):
+            if len(g) < 3 or g["snapshot_date"].tail(3).isna().any():
+                continue
+            w = g.tail(3)
+            mn = (w["snapshot_date"].dt.year * 12 + w["snapshot_date"].dt.month).to_numpy()
+            if mn[1] - mn[0] == 1 and mn[2] - mn[1] == 1:
+                seq_rows.append(build_sequence_row(w, self.num, self.cat, self.trend))
+                seq_pos.append(pos[cid])
+
+        n = len(latest)
+        expected = np.full(n, np.nan)
+        p_stage = np.full(n, np.nan)
+        cond = np.full(n, np.nan)
+        if seq_rows:
+            seq_df = pd.DataFrame(seq_rows)
+            for c in self.temporal:
+                if c not in seq_df.columns:
+                    seq_df[c] = np.nan
+            for c in seq_df.columns:
+                if seq_df[c].dtype == object:
+                    seq_df[c] = seq_df[c].where(seq_df[c].notna(), np.nan)
+            e, ps, cd = self._predict_m2(seq_df)
+            expected[seq_pos], p_stage[seq_pos], cond[seq_pos] = e, ps, cd
+
+        out = pd.DataFrame(
+            {
+                "customer_id": latest["customer_id"],
+                "snapshot_date": latest["snapshot_date"].dt.strftime("%Y-%m-%d"),
+                "purchase_probability": np.round(p1, 4),
+                "will_purchase_30d": p1 >= self.t1,
+                "expected_value_30d": np.round(expected, 4),
+                "value_if_purchase": np.round(cond, 4),
+                "value_stage1_probability": np.round(p_stage, 4),
+                "repeat_probability": np.round(p3, 4),
+                "will_repeat_30d": p3 >= self.t3,
+            }
         )
-        expected = p_buy * cond
+        out["value_note"] = np.where(
+            np.isnan(expected), "needs 3 consecutive monthly snapshots", ""
+        )
+        return out
 
-        # Model 3 — repeat purchase (>1 distinct day)
-        p3 = self.m3["model"].predict_proba(
-            self.m3["preprocessor"].transform(X)
-        )[:, 1]
-
+    def predict_records(self, customers: list[dict]) -> list[dict]:
+        """customers: [{"customer_id": "...", "snapshots": [{snapshot_date, ...features}, ...]}]"""
+        rows = []
+        for i, c in enumerate(customers):
+            cid = c.get("customer_id") or f"customer_{i}"
+            for s in c["snapshots"]:
+                rows.append({**s, "customer_id": cid})
+        res = self.predict_snapshots(pd.DataFrame(rows))
+        res = res.astype(object).where(res.notna(), None)
         out = []
-        for i in range(len(X)):
+        for r in res.to_dict("records"):
             out.append(
                 {
-                    "purchase_probability": round(float(p1[i]), 4),
-                    "will_purchase_30d": bool(p1[i] >= self.t1),
-                    "expected_value_30d": round(float(expected[i]), 2),
-                    "value_if_purchase": round(float(cond[i]), 2),
-                    "value_stage1_probability": round(float(p_buy[i]), 4),
-                    "repeat_probability": round(float(p3[i]), 4),
-                    "will_repeat_30d": bool(p3[i] >= self.t3),
+                    k: (v.item() if hasattr(v, "item") else v)
+                    for k, v in r.items()
+                    if not (isinstance(v, float) and math.isnan(v))
                 }
             )
         return out
