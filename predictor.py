@@ -1,7 +1,8 @@
 """Shared inference logic — used by both the FastAPI service and the Streamlit app.
 
 Models 1 & 3 use the customer's LATEST monthly snapshot.
-Model 2 (customer value) needs 3 CONSECUTIVE monthly snapshots ending at the latest one.
+Model 2 (customer value) needs 3 CONSECUTIVE monthly snapshots ending at the latest one;
+the 2 previous months can come automatically from a history file (artifacts/history.csv.gz).
 """
 import json
 import math
@@ -201,3 +202,53 @@ class Predictor:
                 }
             )
         return out
+
+
+# ====================================================================
+# History support: the user enters only the CURRENT month, the previous
+# 2 months are looked up from a history file when available.
+# ====================================================================
+HISTORY_FILE = ART_DIR / "history.csv.gz"
+
+
+def month_start(s):
+    """Series of dates -> Series of month-start Timestamps."""
+    return pd.to_datetime(s, errors="coerce").dt.to_period("M").dt.to_timestamp()
+
+
+def load_history(source=None):
+    """source: path or uploaded file (CSV / CSV.GZ). None -> bundled artifacts/history.csv.gz.
+    Returns a DataFrame, or None if no history is available."""
+    if source is None:
+        if not HISTORY_FILE.exists():
+            return None
+        source = HISTORY_FILE
+    name = str(getattr(source, "name", source))
+    h = pd.read_csv(source, compression="gzip" if name.endswith(".gz") else "infer")
+    if not {"customer_id", "snapshot_date"}.issubset(h.columns):
+        raise ValueError("History file needs the columns: customer_id, snapshot_date")
+    h["customer_id"] = h["customer_id"].astype(str)
+    h["snapshot_date"] = month_start(h["snapshot_date"])
+    h = h.dropna(subset=["snapshot_date"])
+    h = h.drop_duplicates(["customer_id", "snapshot_date"], keep="last")
+    return h.reset_index(drop=True)
+
+
+def attach_history(data: pd.DataFrame, history, n_prev: int = 2) -> pd.DataFrame:
+    """For every customer in `data` (its latest month = current month), add the previous
+    `n_prev` months found in `history`. Rows in `data` override history rows."""
+    d = data.copy()
+    if history is None or "customer_id" not in d.columns or "snapshot_date" not in d.columns:
+        return d
+    d["customer_id"] = d["customer_id"].astype(str)
+    d["snapshot_date"] = month_start(d["snapshot_date"])
+    cur = d.groupby("customer_id")["snapshot_date"].max()
+    cur_m = cur.dt.year * 12 + cur.dt.month
+    h = history[history["customer_id"].isin(cur.index)].copy()
+    if h.empty:
+        return d
+    h_m = h["snapshot_date"].dt.year * 12 + h["snapshot_date"].dt.month
+    c_m = h["customer_id"].map(cur_m)
+    h = h[(h_m < c_m) & (h_m >= c_m - n_prev)]
+    out = pd.concat([h, d], ignore_index=True)
+    return out.drop_duplicates(["customer_id", "snapshot_date"], keep="last").reset_index(drop=True)
